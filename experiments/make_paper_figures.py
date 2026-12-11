@@ -10,6 +10,7 @@ re-run this script.
 from __future__ import annotations
 
 import csv
+import math
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -48,6 +49,14 @@ def write(name, prov, body):
 
 
 G_SUP = _gamma_sup()
+
+
+def _sitl():
+    """Headline numbers of the PX4 SITL delay campaign
+    (experiments/px4_sitl/analyse_campaign.py), or None before it has run."""
+    import json
+    p = RESULTS / "px4_sitl" / "px4_delay_headline.json"
+    return json.load(open(p)) if p.exists() else None
 
 # ----------------------- Paper C: operating curve -----------------------
 
@@ -390,63 +399,202 @@ def block_paperA_fig3():
           "margin family", "".join(body))
 
 
+TAU_LIN_S = 2.0          # domain of the linear interface model (App. lindomain)
+BENIGN_CEIL_S = 0.178    # largest benign forwarding residual (FPR = 0 floor)
+L_LOC, T_C, H_MAL = 1.181, 1.0, 2
+
+
+def theta_star(m, gamma, amplified=True):
+    """Certifiable window edge, Eq. (thetastar): the tube edge capped at the
+    domain of the measured interface."""
+    amp = math.exp(L_LOC * T_C) if amplified else 1.0
+    return min(m / (gamma * amp * H_MAL), TAU_LIN_S / H_MAL)
+
+
 def block_paperA_fig4_sensitivity():
-    """The decisive-result figure: theta*(margin) per delta mapping, with
-    theta=0.25 s and the FPR-0 floor drawn in. From
-    certified_operating_window.csv (scenario 1, Gronwall tube)."""
+    """The headline figure: the certifiable window edge theta*(m) for the
+    measured and the kinematic mapping, capped at tau_lin/H, with the benign
+    ceiling as the lower edge and the default setting theta=0.25 s."""
     window = [r for r in load("certified_operating_window.csv")
               if r["scenario"] == "1"
               and r["amplification"].startswith("gronwall_")]
-    styles = [("empirical_campaign_sup", "netcol,mark=*,thick",
-               "measured $\\gamma{=}1.625$\\,m/s"),
-              ("kinematic_v15", "accent,mark=triangle*,thick,dashed",
-               "kinematic $\\gamma{=}15$\\,m/s")]
-    body = []
-    for mname, style, leg in styles:
-        pts = sorted((float(r["margin_m"]), float(r["theta_star_s"]))
-                     for r in window if r["mapping"] == mname)
-        body.append(f"\\addplot[{style}] coordinates {{{coords(pts, '({:g},{:.4f})')}}};\n"
-                    f"\\addlegendentry{{{leg}}}\n")
-    body.append(
-        "\\draw[black,dotted,thick] (axis cs:2,0.25) -- (axis cs:20,0.25) "
-        "node[pos=0.04,anchor=south west,font=\\small] "
-        "{paper point $\\theta{=}0.25$\\,s};\n"
-        "\\draw[black!60,dashed] (axis cs:2,0.178) -- (axis cs:20,0.178) "
-        "node[pos=0.04,anchor=north west,font=\\small] "
-        "{benign ceiling $0.178$\\,s};\n")
+    # consistency with the committed window table (uncapped tube edge)
+    for r in window:
+        if r["mapping"] == "empirical_campaign_sup":
+            m = float(r["margin_m"])
+            assert abs(float(r["theta_star_s"]) - m / (G_SUP * math.exp(L_LOC) * H_MAL)) < 2e-3
+    cap = TAU_LIN_S / H_MAL
+    knee = cap * G_SUP * math.exp(L_LOC * T_C) * H_MAL
+    ms = sorted({2.0, 2.65, 5.0, 10.0, knee, 20.0, 22.0, 1.8})
+    meas = [(m, theta_star(m, G_SUP)) for m in ms]
+    kin = [(m, theta_star(m, 15.0)) for m in ms]
+    knee1 = cap * G_SUP * H_MAL
+    direct = [(m, theta_star(m, G_SUP, amplified=False))
+              for m in sorted({1.8, 2.0, knee1, 5.0, 10.0, 20.0, 22.0})]
+    fill_lo = BENIGN_CEIL_S * G_SUP * math.exp(L_LOC * T_C) * H_MAL
+    fill = [(m, theta_star(m, G_SUP)) for m in ms if m >= fill_lo]
+    fill = [(fill_lo, BENIGN_CEIL_S)] + fill
+    body = [
+        f"\\addplot[draw=none,fill=netcol,fill opacity=0.12,forget plot] coordinates "
+        f"{{{coords(fill, '({:.3f},{:.4f})')}(22,{BENIGN_CEIL_S})}} -- cycle;\n",
+        f"\\addplot[netcol,very thick] coordinates {{{coords(meas, '({:.3f},{:.4f})')}}};\n"
+        f"\\addlegendentry{{measured $\\gamma{{=}}{G_SUP:.3f}$\\,m/s}}\n",
+        f"\\addplot[accent,thick,dashed] coordinates {{{coords(kin, '({:.3f},{:.4f})')}}};\n"
+        "\\addlegendentry{kinematic $\\gamma{=}15$\\,m/s}\n",
+        f"\\addplot[netcol,thin,densely dotted] coordinates {{{coords(direct, '({:.3f},{:.4f})')}}};\n"
+        "\\addlegendentry{measured, no amplification}\n",
+        "\\addplot[only marks,mark=*,netcol,forget plot] coordinates "
+        f"{{{coords([(m, theta_star(m, G_SUP)) for m in (2, 5, 10, 20)], '({:g},{:.4f})')}}};\n",
+        "\\draw[black,dotted,thick] (axis cs:1.8,0.25) -- (axis cs:22,0.25) "
+        "node[pos=0.98,anchor=south east,font=\\scriptsize,inner sep=1pt] "
+        "{default $\\theta{=}0.25$\\,s};\n"
+        f"\\draw[black!60,dashed] (axis cs:1.8,{BENIGN_CEIL_S}) -- (axis cs:22,{BENIGN_CEIL_S}) "
+        "node[pos=0.98,anchor=north east,font=\\scriptsize,inner sep=1pt] "
+        f"{{benign ceiling ${BENIGN_CEIL_S}$\\,s}};\n"
+        f"\\node[anchor=south east,font=\\scriptsize,inner sep=1pt] at (axis cs:22,{cap}) "
+        "{cap $\\tau_{\\mathrm{lin}}/H$};\n"]
     write("block_paperA_fig4_sensitivity.tex",
           "real-corpus gamma (Whelan 3-flight hover) + simulation-derived "
-          "H, slack; theta* = m/(gamma e^{LT} H)", "".join(body))
+          "H, slack; theta* = min{m/(gamma e^{LT} H), tau_lin/H}", "".join(body))
+    with open(RESULTS / "certifiable_window_edge.csv", "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["margin_m", "theta_star_measured_s", "theta_star_measured_unamplified_s",
+                    "theta_star_kinematic_s", "tube_edge_uncapped_s", "cap_s",
+                    "benign_ceiling_s", "default_theta_certified"])
+        for m in (2, 2.65, 3, 5, 10, 10.6, 15, 20):
+            ts = theta_star(m, G_SUP)
+            w.writerow([m, round(ts, 4), round(theta_star(m, G_SUP, False), 4),
+                        round(theta_star(m, 15.0), 4),
+                        round(m / (G_SUP * math.exp(L_LOC) * H_MAL), 4), cap,
+                        BENIGN_CEIL_S, int(ts >= 0.25)])
 
 
 def block_paperA_tab2():
     lip = {r["estimator"]: r for r in load("local_lipschitz.csv")}
     lloc = float(lip["L_local_max (data-driven trajectories)"]["value"])
-    rloc = float(lip["L_local_max (data-driven trajectories)"]["gronwall_radius"])
+    amp = math.exp(lloc * T_C)
+    sitl = _sitl()
+    sitl_row = ""
+    if sitl:
+        sitl_row = (
+            "$\\gamma$ on forwarding delay & "
+            f"${sitl['gamma_ts_sup']:.2f}$\\,m/s (cruise $5$--$15$\\,m/s, "
+            "generation-time fusion) & SITL\\\\\n"
+            "Closed-loop amplification & "
+            f"${sitl['amp_ts_max']:.2f}$ (route deviation over estimate error) & SITL\\\\\n")
     body = (
         "\\begin{tabularx}{\\columnwidth}"
-        "{@{}p{1.9cm}@{\\hspace{5pt}}X@{\\hspace{5pt}}p{1.75cm}@{}}\n"
+        "{@{}p{2.55cm}@{\\hspace{5pt}}X@{\\hspace{5pt}}p{1.45cm}@{}}\n"
         "\\toprule\n"
-        "\\textbf{Component} & \\textbf{Constant} & \\textbf{Provenance}\\\\\n"
+        "\\textbf{Quantity} & \\textbf{Value} & \\textbf{Source}\\\\\n"
         "\\midrule\n"
-        f"Lipschitz--Gr\\\"onwall & $\\hat L_{{\\mathrm{{loc}}}}{{=}}{lloc:.3f}"
-        f"\\Rightarrow R{{=}}{rloc:.3f}$; global $\\hat L{{=}}1.013\\Rightarrow "
-        "R{=}0.182$ & trained ckpt [fixture]\\\\\n"
-        "Rand.\\ smoothing & $\\sigma{=}0.25$, $R_{\\ell_2}{=}0.44$ "
-        "(measured $0.446$) & trained ckpt [fixture]\\\\\n"
-        "PAC--Bayes & McAllester on real $R_{\\mathrm{emp}}$; numeric KL "
-        "pending & methods ch.\\ [pending]\\\\\n"
-        "MWU regret & $R(N)\\le\\sqrt{N\\ln 4}$; $N{=}100\\Rightarrow11.77$ & "
-        "exact\\\\\n"
-        "Unit bridge (RF classes) & \\code{caf\\_shift\\_v2}: $0.45$\\,m "
-        "(Gr\\\"onwall) / $1.15$\\,m (RS) & synthetic IQ [TEXBAT pending]\\\\\n"
-        "$\\theta\\mapsto\\delta$ (delay class) & "
-        "$\\gamma{=}1.625$\\,m/s (supremum, 674 samples); kinematic "
-        "$15$\\,m/s fallback & real flights [hover]\\\\\n"
+        "Residual budget $\\Delta(\\theta)$ & $H\\min(\\theta,s)$, $H{=}2$, "
+        "$s{=}5$\\,s; measured cap $4.84$\\,s & harness\\\\\n"
+        "Benign residual ceiling & $0.178$\\,s (lower window edge) & harness\\\\\n"
+        f"Interface rate $\\gamma$ & ${G_SUP:.3f}$\\,m/s (supremum, 674 samples); "
+        "kinematic fallback $15$\\,m/s & real flights\\\\\n"
+        "Interface domain $\\tau_{\\mathrm{lin}}$ & $2$\\,s of hidden delay & "
+        "real flights\\\\\n"
+        f"Lipschitz constant $L$ & trajectory maximum ${lloc:.3f}$ (random states $1.01$) & "
+        "trained model\\\\\n"
+        f"Amplification $e^{{LT_c}}$ & ${amp:.2f}$ at $T_c{{=}}1$\\,s & derived\\\\\n"
+        f"{sitl_row}"
         "\\bottomrule\n"
         "\\end{tabularx}\n")
     write("block_paperA_tab2.tex",
-          "mixed; every row carries its own tag", body)
+          "mixed; every row names its source", body)
+
+
+def block_sitl():
+    """Table and macros for the PX4 SITL delay campaign. Every number the
+    paper quotes about the campaign is a macro written here."""
+    h = _sitl()
+    if not h:
+        return
+    name = {"timestamp": "generation time", "arrival": "arrival",
+            "strict": "freshness check"}
+    f = lambda x, d=2: "--" if x is None else f"{x:.{d}f}"
+    body = ["\\begin{tabularx}{\\columnwidth}{@{}Xrrrrrr@{}}\n\\toprule\n"
+            "\\textbf{Fusion} & $\\theta$ & done & est. & route & "
+            "$\\delta(\\theta)$ & $\\rho(\\theta)$\\\\\n\\midrule\n"]
+    last = None
+    for c in h["cells"]:
+        if last and c["arm"] != last:
+            body.append("\\midrule\n")
+        lab = name[c["arm"]] if c["arm"] != last else ""
+        last = c["arm"]
+        vals = (f"${f(c['attr_est_err_max_m'], 1)}$ & ${f(c['attr_route_dev_max_m'], 1)}$"
+                if not (c["arm"] == "strict" and c["completed"] == 0)
+                else "\\multicolumn{2}{r}{aiding lost}")
+        body.append(f"{lab} & ${c['theta_s']:g}$ & ${c['completed']}/{c['flights']}$ & {vals} & "
+                    f"${f(c['delta_cert_m'])}$ & ${f(c['rho_cert_m'])}$\\\\\n")
+    body.append("\\bottomrule\n\\end{tabularx}\n")
+    write("block_sitl_tab.tex",
+          "simulation (PX4 v1.15.4 SITL, results/px4_sitl/px4_delay_headline.json)",
+          "".join(body))
+
+    g = {(x["arm"], x["speed_m_s"]): x for x in h["gamma_by_speed"]}
+    cell = {(c["arm"], c["theta_s"]): c for c in h["cells"]}
+    gs = h["gamma_ts_sup"]
+    amp = math.exp(L_LOC * T_C)
+    edge = lambda m, gam, a=amp: min(m / (gam * a * H_MAL), TAU_LIN_S / H_MAL)
+    mac = {
+        "SitlFlights": h["flights_total"], "SitlAttackFlights": h["flights_attack"],
+        "SitlPairings": h["pairings"],
+        "SitlTsFlights": h["ts_flights"], "SitlTsDone": h["ts_completed"],
+        "SitlTsInTube": h["ts_within_cert_tube"],
+        "SitlTsInDelta": h["ts_est_within_delta_cert"],
+        "SitlTsInDirect": h["ts_within_unamplified_tube"],
+        "SitlTsOverDelta": h["ts_completed"] - h["ts_est_within_delta_cert"],
+        "SitlGammaTs": f"{gs:.2f}",
+        "SitlGammaTsPnf": f"{h['gamma_ts_p95_sup']:.2f}",
+        "SitlGammaTsBudget": f"{h['gamma_ts_budget_sup']:.2f}",
+        "SitlGammaTsRatio": f"{gs / G_SUP:.1f}",
+        "SitlGammaArr": f"{h['gamma_arrival_sup']:.0f}",
+        "SitlAmp": f"{h['amp_ts_max']:.2f}", "SitlAmpRun": f"{h['amp_ts_run_max']:.2f}",
+        "SitlAttackOnly": f"{h['ts_attack_only_err_max_m']:.2f}",
+        "SitlSlipMax": f"{h['ts_slip_max_s']:.1f}",
+        "SitlSlipPct": f"{100 * h['ts_slip_max_frac']:.1f}",
+        "SitlSlipOver": h["ts_slip_over_budget"],
+        "SitlArrFlights": h["arrival_flights"],
+        "SitlArrOverKinEst": h["arrival_est_over_kinematic"],
+        "SitlArrOverKinTube": h["arrival_route_dev_over_kinematic"],
+        "SitlBenignTsErr": f"{h['benign_ts_est_err_med_m']:.2f}",
+        "SitlBenignArrErr": f"{h['benign_arrival_est_err_med_m']:.1f}",
+        # window edge re-evaluated at the rate measured on the delay class
+        "SitlEdgeFive": f"{edge(5, gs):.2f}", "SitlEdgeTen": f"{edge(10, gs):.2f}",
+        "SitlEdgeTwo": f"{edge(2, gs):.2f}",
+        "SitlMinMargin": f"{0.25 * gs * amp * H_MAL:.1f}",
+        "SitlCapMargin": f"{(TAU_LIN_S / H_MAL) * gs * amp * H_MAL:.1f}",
+        "SitlDirectMinMargin": f"{0.25 * gs * H_MAL:.1f}",
+        "SitlProduct": f"{h['route_rate_ts_budget_sup']:.1f}",
+        "SitlNotStarted": h["flights_not_started"],
+        "CertProduct": f"{G_SUP * amp:.1f}",
+    }
+    for v in (5, 10, 15):
+        w = {5: "Five", 10: "Ten", 15: "Fifteen"}[v]
+        if ("timestamp", float(v)) in g:
+            mac["SitlGammaTs" + w] = f"{g[('timestamp', float(v))]['gamma_fit_max_m_s']:.2f}"
+        if ("arrival", float(v)) in g:
+            mac["SitlGammaArr" + w] = f"{g[('arrival', float(v))]['gamma_fit_max_m_s']:.0f}"
+    for arm, key in (("timestamp", "Ts"), ("arrival", "Arr"), ("strict", "Str")):
+        for th, tk in ((0.25, "Q"), (0.5, "H"), (1.0, "O")):
+            c = cell.get((arm, th))
+            if c:
+                mac[f"Sitl{key}Done{tk}"] = f"{c['completed']}/{c['flights']}"
+                mac[f"Sitl{key}Est{tk}"] = f(c["attr_est_err_max_m"], 1)
+                mac[f"Sitl{key}Dev{tk}"] = f(c["attr_route_dev_max_m"], 1)
+    lines = "".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in mac.items())
+    write("sitl_numbers.tex",
+          "simulation (PX4 v1.15.4 SITL, results/px4_sitl/px4_delay_headline.json)", lines)
+
+    # the window edge under the rate measured on the delay class
+    ms = sorted({1.8, 2.0, 5.0, 10.0, (TAU_LIN_S / H_MAL) * gs * amp * H_MAL, 20.0, 22.0})
+    pts = [(m, edge(m, gs)) for m in ms]
+    write("block_sitl_edge.tex",
+          "simulation-derived rate (PX4 SITL, delay class) in the window edge",
+          f"\\addplot[autocol,thick,dashdotted] coordinates {{{coords(pts, '({:.3f},{:.4f})')}}};\n"
+          f"\\addlegendentry{{SITL delay $\\gamma{{=}}{gs:.2f}$\\,m/s}}\n")
 
 
 def block_paperC_fig5_alltopo():
@@ -482,9 +630,8 @@ def block_paperC_tab_ingest():
         if r["staged"] == "1":
             body.append(f"{label[r['source']]} & {int(r['events']):,} & "
                         f"{r['windows']}\\\\\n")
-        else:
-            body.append(f"{label[r['source']]} & \\multicolumn{{2}}{{r}}"
-                        "{adapter ready; file pending}\\\\\n")
+        # a source whose release file could not be retrieved is not part of
+        # the corpus and gets no row
     body.append("\\dataset{DATAMUt} traces & \\multicolumn{2}{r}{generated "
                 "per sweep (15{,}392 hops)}\\\\\n\\bottomrule\n"
                 "\\end{tabularx}\n")
@@ -602,6 +749,7 @@ def main() -> int:
     block_paperA_fig4_sensitivity()
     block_paperA_tab2()
     block_paperA_fig_budget()
+    block_sitl()
     ledger()
     return 0
 
