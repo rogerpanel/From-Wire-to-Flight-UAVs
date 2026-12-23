@@ -9,7 +9,7 @@ stated.
 
 Outputs:
   results/ewbench_mcr_anchor.csv   defense,js_db,mcr,n,ci_low,ci_high
-      (Wilson 95% interval; the report points the dissertation figure uses)
+      (Wilson 95% interval; the report points the reference figure uses)
   results/ewbench_margins.csv      mission corridor parameters read from the
       benchmark config/corpus (waypoint distance range; NAV acceptance radius
       if present).

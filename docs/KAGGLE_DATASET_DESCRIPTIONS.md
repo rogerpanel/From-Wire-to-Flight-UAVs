@@ -107,8 +107,7 @@ malicious-delay regimes are provided (low, 1–7 s; medium, 1–10 s) against a 
 inter-UAV contact window, across grid, ring, and double-ring topologies with
 AODV / OLSR / DSR / DSDV routing. Runs are deterministic per seed.
 
-**Attribution.** Derived from the **DATAMUt** detector (Keiwan Soltani; Anonymised Research Group
-group, Anonymised University — F. Turrin, M. Conti). *Cite the original DATAMUt
+**Attribution.** Derived from the **DATAMUt** detector (Soltani et al.). *Cite the original DATAMUt
 publication — fill in canonical reference/DOI here — in addition to this aggregate.*
 **Licence / redistribution:** confirm terms with the original authors before reuse;
 this project redistributes generated traces with permission for research use.

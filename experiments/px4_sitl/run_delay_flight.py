@@ -64,9 +64,15 @@ FIX_SIGMA_M = 0.30                            # per-axis position noise of an ai
 VEL_SIGMA_M_S = 0.20                          # per-axis velocity noise of an aiding fix
 HOME = (30.0, 90.0, 489.4)                     # magnetic declination ~0 (-0.03 deg): EV frame = mag frame
 CRUISE_ALT = 30.0
+WIND_MEAN, WIND_GUST = 6.0, 2.0                # m/s: mean wind and per-axis gust std (--wind)
 # Rectangular circuit, local N/E metres from home: four cruise legs, three
 # 90-degree turns. Total path 1000 m.
 CIRCUIT = [(0.0, 0.0), (300.0, 0.0), (300.0, 200.0), (0.0, 200.0), (0.0, 0.0)]
+# Held-out route for validation: eight legs of 120-134 m with seven turns of
+# 63 to 127 degrees (a sawtooth out and back). Total path 1044 m.
+ZIGZAG = [(0.0, 0.0), (120.0, 60.0), (240.0, 0.0), (360.0, 60.0), (360.0, 180.0),
+          (240.0, 120.0), (120.0, 180.0), (0.0, 120.0), (0.0, 0.0)]
+ROUTES = {"rect": CIRCUIT, "zig": ZIGZAG}
 
 
 def benign_residuals() -> list[float]:
@@ -110,6 +116,19 @@ def write_params(etc: Path, a) -> None:
         ("COM_DL_LOSS_T", 300), ("COM_ARM_WO_GPS", 1),
         ("COM_DISARM_PRFLT", -1), ("SIM_BAT_DRAIN", 80000), ("COM_LOW_BAT_ACT", 0), ("SDLOG_MODE", 1),
     ]
+    if getattr(a, "airframe", "a") == "b":
+        # Second airframe: a 2.5 kg quadrotor with longer arms, 2.4x the inertia,
+        # lower thrust-to-weight (1.63 against 2.04) and twice the drag coefficient.
+        # Controller and estimator gains are left at the PX4 defaults.
+        p += [("SIH_MASS", 2.5), ("SIH_IXX", 0.06), ("SIH_IYY", 0.06), ("SIH_IZZ", 0.10),
+              ("SIH_L_ROLL", 0.3), ("SIH_L_PITCH", 0.3), ("SIH_T_MAX", 10.0),
+              ("SIH_Q_MAX", 0.25), ("SIH_KDV", 0.6)]
+    if getattr(a, "wind", False):
+        # Wind stress (needs patches/px4_v1.15.4_sih_wind.patch): mean wind of
+        # WIND_MEAN from a seed-dependent direction, plus gusts.
+        d = math.radians((a.seed * 47) % 360)
+        p += [("SIH_WIND_N", round(WIND_MEAN * math.cos(d), 3)), ("SIH_WIND_E", round(WIND_MEAN * math.sin(d), 3)),
+              ("SIH_WIND_GUST", WIND_GUST), ("SIH_WIND_SEED", a.seed)]
     with open(etc / "init.d-posix" / "px4-rc.params", "a") as fh:
         fh.write("\n# --- run_delay_flight.py ---\n")
         for k, v in p:
@@ -131,11 +150,22 @@ def main() -> int:
     ap.add_argument("--speed", type=float, default=10.0)
     ap.add_argument("--seed", type=int, default=37)
     ap.add_argument("--horizon-ms", type=float, default=600.0)
+    ap.add_argument("--route", choices=sorted(ROUTES), default="rect")
+    ap.add_argument("--attacker", choices=["margin", "saturating"], default="margin",
+                    help="margin: a fixed extra delay min(theta,s)-B_MAX-GUARD on every malicious "
+                         "hop; saturating: each malicious hop is topped up to theta-GUARD, the "
+                         "largest residual that still evades (uses the whole budget)")
+    ap.add_argument("--airframe", choices=["a", "b"], default="a",
+                    help="a: the 1 kg SIH quadrotor of the main campaign; b: a 2.5 kg quadrotor "
+                         "with lower thrust-to-weight, used for the transfer campaign")
+    ap.add_argument("--wind", action="store_true",
+                    help="6 m/s mean wind from a seed-dependent direction with 2 m/s gusts")
     ap.add_argument("--instance", type=int, default=0)
     ap.add_argument("--speed-factor", type=float, default=4.0)
     ap.add_argument("--timeout", type=float, default=900.0, help="wall seconds")
     a = ap.parse_args()
 
+    circuit = ROUTES[a.route]
     rng = random.Random(a.seed * 100003 + int(a.theta * 1000) * 7 + int(a.speed))
     benign = benign_residuals()
     extra = attacker_extra(a.theta)
@@ -155,10 +185,10 @@ def main() -> int:
                              "-w", str(run / "rootfs"), str(run / "etc")],
                             env=env, stdout=log, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, start_new_session=True)
-    meta = {"tag": a.tag, "arm": a.arm, "theta_s": a.theta, "speed_m_s": a.speed,
+    meta = {"tag": a.tag, "airframe": a.airframe, "wind": bool(a.wind), "arm": a.arm, "theta_s": a.theta, "speed_m_s": a.speed,
             "seed": a.seed, "horizon_ms": a.horizon_ms, "attacker_extra_per_hop_s": extra,
             "H": len(MAL_HOPS) if a.theta > 0 else 0, "fix_sigma_m": FIX_SIGMA_M,
-            "report_period_s": REPORT_PERIOD_S, "circuit_ne_m": CIRCUIT,
+            "report_period_s": REPORT_PERIOD_S, "route": a.route, "attacker": a.attacker, "circuit_ne_m": circuit,
             "cruise_alt_m": CRUISE_ALT, "reports": [], "status": "started"}
     t_wall0 = time.time()
     try:
@@ -250,7 +280,7 @@ def main() -> int:
                 lat0, lon0 = lat, lon
                 items.clear()
                 items.append((mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, lat0, lon0, CRUISE_ALT, 0.0, 0.0))
-                for (wn, we) in CIRCUIT[1:]:
+                for (wn, we) in circuit[1:]:
                     la, lo = ne_to_ll(wn, we, lat0, lon0)
                     items.append((mavutil.mavlink.MAV_CMD_NAV_WAYPOINT, la, lo, CRUISE_ALT, 0.0, 0.0))
                 items.append((mavutil.mavlink.MAV_CMD_NAV_LAND, lat0, lon0, 0.0, 0.0, 0.0))
@@ -265,11 +295,16 @@ def main() -> int:
             # --- generate one aiding report per period ---
             if now >= next_gen:
                 hops = [rng.choice(benign) for _ in range(N_HOPS)]
-                mal = extra if attack_on else 0.0
-                resid = [h + (mal if i in MAL_HOPS else 0.0) for i, h in enumerate(hops)]
+                if not attack_on:
+                    resid = list(hops)
+                elif a.attacker == "saturating":
+                    top = min(a.theta, SLACK_S) - GUARD
+                    resid = [max(h, top) if i in MAL_HOPS else h for i, h in enumerate(hops)]
+                else:
+                    resid = [h + (extra if i in MAL_HOPS else 0.0) for i, h in enumerate(hops)]
                 d = sum(resid)
                 rec = {"t_gen": round(now, 4), "hop_residual_s": [round(x, 4) for x in resid],
-                       "delay_s": round(d, 4), "attacker_s": round(mal * len(MAL_HOPS), 4),
+                       "delay_s": round(d, 4), "attacker_s": round(d - sum(hops), 4),
                        "max_hop_residual_s": round(max(resid), 4)}
                 queue.append((now + d, now, n + rng.gauss(0, FIX_SIGMA_M),
                               e + rng.gauss(0, FIX_SIGMA_M), dn,
